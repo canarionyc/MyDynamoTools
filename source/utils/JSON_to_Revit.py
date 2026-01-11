@@ -3,14 +3,14 @@ import json
 import math
 import os
 import datetime
+import traceback
+import System.Collections.Generic as SCG
 
 # ========================================================
 # CONFIGURATION
 # ========================================================
-# 1=Solera, 2=PTER, 3=SanitarySlab, 4=P02 Walls, 5=AtticFloor, 6=Roof
 TARGET_STAGE = 6
 
-# Auto-detect Desktop for Log File
 user_home = os.environ['USERPROFILE']
 desktop = os.path.join(user_home, "Desktop")
 if not os.path.exists(desktop): desktop = os.path.join(user_home, "OneDrive", "Desktop")
@@ -18,55 +18,93 @@ LOG_FILE = os.path.join(desktop, "Revit_Construction_Log.txt")
 
 
 # ========================================================
-# PART 1: MATH & TRANSFORM ENGINE (The "Missing Link")
+# HELPER: LOGGING
 # ========================================================
-
 def log(msg):
-    """Writes to text file and prints to console"""
     ts = datetime.datetime.now().strftime("%H:%M:%S")
     entry = "[{}] {}".format(ts, msg)
+    print(entry)
     try:
         with open(LOG_FILE, 'a') as f:
             f.write(entry + "\n")
     except:
         pass
-    print(entry)
+
+
+def log_error(context, error_obj):
+    msg = "ERROR in {}: {}".format(context, error_obj)
+    tb = traceback.format_exc()
+    log(msg)
+    log("TRACEBACK:\n" + tb)
+    log("------------------------------------------------")
+
+
+# ========================================================
+# PART 1: THE UNIFIED MATRIX (FIXED)
+# ========================================================
+def cross_product(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ]
 
 
 def get_global_vertices(geom_data):
     """
-    Applies the BEM Azimuth/Tilt transformation to local polygon points.
-    Returns list of (x, y, z) tuples in METERS.
+    HULC Coordinate System Re-derivation:
+    - Origin: Given by 'position' [x, y, z]
+    - Azimuth (Az): 0=South, 90=East, 180=North, 270=West.
+    - Tilt (T): 0=Flat(Up), 90=Vertical.
+    - Polygon: CCW sequence.
+    - Normal (N): Derived from Az/Tilt.
+    - Local X (Vx): Horizontal vector on the face.
+    - Local Y (Vy): Vector 'up' the face (perp to Vx and N).
     """
     pos = geom_data.get('position', [0, 0, 0])
     az_deg = geom_data.get('azimuth', 0)
     tilt_deg = geom_data.get('tilt', 90)
     polygon = geom_data.get('polygon', [])
 
-    # Radians
     az_rad = math.radians(az_deg)
     tilt_rad = math.radians(tilt_deg)
 
-    # Basis Vectors (Per your specification)
-    # Vx: Horizontal vector along wall face
-    vx = [math.cos(az_rad), -math.sin(az_rad), 0]
+    # 1. Calculate Normal Vector (N)
+    # HULC Azimuth 0 is South (0, -1, 0)
+    # n_x = sin(Az) * sin(Tilt)
+    # n_y = -cos(Az) * sin(Tilt)  (Negative because 0 deg is -Y)
+    # n_z = cos(Tilt)
+    nx = math.sin(az_rad) * math.sin(tilt_rad)
+    ny = -math.cos(az_rad) * math.sin(tilt_rad)
+    nz = math.cos(tilt_rad)
+    normal = [nx, ny, nz]
 
-    # Vy: Vertical/Slanted vector
-    vy = [
-        math.sin(az_rad) * math.cos(tilt_rad),
-        math.cos(az_rad) * math.cos(tilt_rad),
-        math.sin(tilt_rad)
-    ]
+    # 2. Calculate Local X (Vx) - The "Horizontal" base vector
+    # If Az=0 (South), Surface faces South. Local X usually runs West->East.
+    # We use vector math: Vx is perpendicular to Global Z and Normal?
+    # Simpler: Rotation of East vector (1,0,0) by Azimuth?
+    # Let's derive from Azimuth definition directly.
+    # Az=0 -> Vx=(1,0,0) [East]
+    # Az=90 -> Vx=(0,1,0) [North]
+    vx = [math.cos(az_rad), math.sin(az_rad), 0]
 
+    # 3. Calculate Local Y (Vy) - The "Up/Slope" vector
+    # Vy = Normal x Vx (Right Hand Rule: X cross Y = Z(Normal)? No.)
+    # Screwdriver Rule: X -> Y is CCW, Normal sticks Out (Z).
+    # So X cross Y = Normal.
+    # Therefore Y = Normal cross X.
+    vy = cross_product(normal, vx)
+
+    # 4. Transform Points
     global_pts = []
     for px, py in polygon:
-        # P_global = Pos + (px * Vx) + (py * Vy)
+        # P_global = Origin + (px * Vx) + (py * Vy)
         gx = pos[0] + (px * vx[0]) + (py * vy[0])
         gy = pos[1] + (px * vx[1]) + (py * vy[1])
         gz = pos[2] + (px * vx[2]) + (py * vy[2])
         global_pts.append((gx, gy, gz))
 
-    return global_pts
+    return global_pts, normal
 
 
 # ========================================================
@@ -77,63 +115,64 @@ class DataParser:
         self.data = json_data
         self.mat_map = {m['id']: m for m in self.data.get('materials', [])}
         self.cons_map = {}
-        # Merge construction lists
         raw_cons = self.data.get('cons', {})
-        for key in raw_cons:
-            if isinstance(raw_cons[key], list):
-                for c in raw_cons[key]: self.cons_map[c['id']] = c
+        if isinstance(raw_cons, dict):
+            for key, val in raw_cons.items():
+                if isinstance(val, list):
+                    for c in val: self.cons_map[c['id']] = c
+        elif isinstance(raw_cons, list):
+            for c in raw_cons: self.cons_map[c['id']] = c
 
     def get_elements_by_phase(self):
         phases = {1: [], 2: [], 3: [], 4: [], 5: [], 6: []}
         space_map = {s['id']: s for s in self.data.get('spaces', [])}
 
         for w in self.data.get('walls', []):
-            # 1. Identify Space & Logic
-            s_id = w.get('space')
-            space = space_map.get(s_id, {})
-            s_name = space.get('name', '')
-            tilt = w.get('geometry', {}).get('tilt', 90)
-
-            # 2. Compute Geometry (The Fix)
             try:
-                # Get raw 3D points in Meters
-                pts_3d = get_global_vertices(w['geometry'])
-            except Exception as e:
-                log("Geom Error {}: {}".format(w.get('name'), e))
+                s_id = w.get('space')
+                space = space_map.get(s_id, {})
+                s_name = space.get('name', '')
+                tilt = w.get('geometry', {}).get('tilt', 90)
+
+                # Get Points AND Normal
+                pts_3d, normal = get_global_vertices(w['geometry'])
+
+                c_id = w.get('cons')
+                cons = self.cons_map.get(c_id, {})
+                layers = []
+                total_width = 0.0
+                for l in cons.get('layers', []):
+                    m = self.mat_map.get(l['material'], {})
+                    w_layer = l.get('e', 0.1)
+                    total_width += w_layer
+                    layers.append({'name': m.get('name', 'Mat'), 'width': w_layer})
+
+                elem = {
+                    'name': w.get('name'),
+                    'type_name': cons.get('name', 'Default'),
+                    'layers': layers,
+                    'total_width': total_width,
+                    'tilt': tilt,
+                    'pts': pts_3d,
+                    'normal': normal
+                }
+
+                if "P01" in s_name:
+                    if tilt == 180:
+                        phases[1].append(elem)
+                    else:
+                        phases[2].append(elem)
+                elif "P02" in s_name:
+                    if tilt == 180:
+                        phases[3].append(elem)
+                    elif tilt == 0:
+                        phases[5].append(elem)
+                    else:
+                        phases[4].append(elem)
+                elif "P03" in s_name:
+                    phases[6].append(elem)
+            except:
                 continue
-
-            # 3. Resolve Type
-            c_id = w.get('cons')
-            cons = self.cons_map.get(c_id, {})
-            layers = []
-            for l in cons.get('layers', []):
-                m = self.mat_map.get(l['material'], {})
-                layers.append({'name': m.get('name', 'Mat'), 'width': l.get('e', 0.1)})
-
-            elem = {
-                'name': w.get('name'),
-                'type_name': cons.get('name', 'Default'),
-                'layers': layers,
-                'tilt': tilt,
-                'pts': pts_3d  # Transformed Points
-            }
-
-            # 4. Sort into Stages
-            if "P01" in s_name:
-                if tilt == 180:
-                    phases[1].append(elem)  # Solera
-                else:
-                    phases[2].append(elem)  # PTER
-            elif "P02" in s_name:
-                if tilt == 180:
-                    phases[3].append(elem)  # Forjado Sanitario
-                elif tilt == 0:
-                    phases[5].append(elem)  # Ceiling/Attic Floor
-                else:
-                    phases[4].append(elem)  # Walls
-            elif "P03" in s_name:
-                phases[6].append(elem)
-
         return phases
 
 
@@ -158,92 +197,153 @@ def build_model(json_path, max_stage):
 
     doc = DocumentManager.Instance.CurrentDBDocument
     TransactionManager.Instance.EnsureInTransaction(doc)
-    log("=== STARTING BUILD STAGE {} ===".format(max_stage))
 
-    with open(json_path, 'r') as f:
-        data = json.load(f)
-    parser = DataParser(data)
-    phased_data = parser.get_elements_by_phase()
+    def get_safe_name(element):
+        try:
+            p = element.get_Parameter(BuiltInParameter.SYMBOL_NAME_PARAM)
+            if p and p.HasValue: return p.AsString()
+            p = element.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_NAME)
+            if p and p.HasValue: return p.AsString()
+            return element.Name
+        except:
+            return "Unknown_Element"
 
-    created_ids = []
-
-    # --- HELPER: UNITS & TYPES ---
     def m2ft(m):
         return m * 3.28084
 
     def get_level(z_meters):
         z_ft = m2ft(z_meters)
-        # Find closest level
         for l in FilteredElementCollector(doc).OfClass(Level):
             if abs(l.Elevation - z_ft) < 0.1: return l.Id
-        # Create
         l = Level.Create(doc, z_ft)
-        l.Name = "Level {:.2f}m".format(z_meters)
+        l.Name = "Nivel {:.2f}m".format(z_meters)
         return l.Id
 
     def ensure_type(name, layers, kind):
-        # (Same simple type logic as before)
-        col = FilteredElementCollector(doc)
-        if kind == 'Wall':
-            col.OfClass(WallType)
-        elif kind == 'Floor':
-            col.OfClass(FloorType)
-        elif kind == 'Roof':
-            col.OfClass(RoofType)
+        try:
+            col = FilteredElementCollector(doc)
+            if kind == 'Wall':
+                col.OfClass(WallType).WhereElementIsElementType()
+            elif kind == 'Floor':
+                col.OfClass(FloorType).WhereElementIsElementType()
+            elif kind == 'Roof':
+                col.OfClass(RoofType).WhereElementIsElementType()
 
-        for t in col:
-            if t.Name == name: return t.Id
+            for t in col:
+                if get_safe_name(t) == name: return t.Id
 
-        template = col.FirstElement()
-        new_t = template.Duplicate(name)
-        struct = new_t.GetCompoundStructure()
-        cs_layers = []
-        for l in layers:
-            w = m2ft(l['width'])
-            if w < 0.01: w = 0.01
-            cs_layers.append(CompoundStructureLayer(w, MaterialFunctionAssignment.Structure, Material.InvalidElementId))
-        struct.SetLayers(cs_layers)
-        new_t.SetCompoundStructure(struct)
-        return new_t.Id
+            template = None
+            for t in col:
+                t_fam = ""
+                try:
+                    t_fam = t.FamilyName
+                except:
+                    pass
+                if t_fam == "Basic Wall" or kind != 'Wall':
+                    template = t
+                    break
 
-    # --- BUILD LOOP ---
+            if not template: template = col.FirstElement()
+            if not template: return None
+
+            new_t = template.Duplicate(name)
+            struct = new_t.GetCompoundStructure()
+            if not struct: return new_t.Id
+
+            cs_layers = []
+            invalid_id = ElementId(-1)
+
+            for l in layers:
+                w = m2ft(l['width'])
+                if w < 0.01: w = 0.01
+                layer = CompoundStructureLayer(w, MaterialFunctionAssignment.Structure, invalid_id)
+                cs_layers.append(layer)
+
+            struct.SetLayers(cs_layers)
+            new_t.SetCompoundStructure(struct)
+            return new_t.Id
+
+        except Exception as e:
+            log_error("Type Creation ({})".format(name), e)
+            return None
+
+    # --- MAIN LOOP ---
+    try:
+        log("Reading JSON: " + json_path)
+        with open(json_path, 'r') as f:
+            data = json.load(f)
+        parser = DataParser(data)
+        phased_data = parser.get_elements_by_phase()
+    except Exception as e:
+        log_error("JSON Parse", e)
+        return
+
+    log("=== STARTING BUILD STAGE {} ===".format(max_stage))
+
     for stg in range(1, max_stage + 1):
-        for e in phased_data[stg]:
-            try:
-                pts = [XYZ(m2ft(p[0]), m2ft(p[1]), m2ft(p[2])) for p in e['pts']]
-                if len(pts) < 3: continue
+        elements = phased_data[stg]
+        log("Stage {}: {} elements".format(stg, len(elements)))
 
-                # Identify Min/Max Z for Level placement
+        for e in elements:
+            try:
+                # 1. Prepare Points
+                pts = [XYZ(round(m2ft(p[0]), 4), round(m2ft(p[1]), 4), round(m2ft(p[2]), 4)) for p in e['pts']]
                 zs = [p.Z for p in pts]
                 min_z = min(zs)
-                max_z = max(zs)
                 level_id = get_level(min_z / 3.28084)
 
-                # --- WALLS (Vertical) ---
+                # Normal for offset calculation
+                norm = e['normal']
+                # Invert normal for "Inward" offset (HULC defines Outer Face)
+                offset_vec = XYZ(-norm[0], -norm[1], -norm[2])
+
+                # ===========================
+                # WALLS
+                # ===========================
                 if abs(e['tilt'] - 90) < 1.0:
                     t_id = ensure_type(e['type_name'], e['layers'], 'Wall')
-                    # Extract Baseline: The two points at the bottom (Min Z)
-                    # Because of the transform, the first two points in polygon might not be the bottom.
-                    # We look for the edge with lowest average Z.
+                    if not t_id: continue
 
-                    # Simple heuristic: The wall usually stands on the XY plane relative to its start
-                    # Or we just find the two points closest to Min Z
-                    base_pts = sorted(pts, key=lambda p: p.Z)[:2]
+                    # Offset Points INWARDS
+                    w_m = e['total_width']
+                    w_ft = m2ft(w_m)
+                    offset_dist = w_ft / 2.0
 
-                    # Create Line
-                    line = Line.CreateBound(base_pts[0], base_pts[1])
-                    height = max_z - min_z
+                    # Only offset X/Y, keep Z (height) same for base curve
+                    # Actually, we offset the line.
+                    p1, p2 = pts[0], pts[1]
+                    if len(pts) > 2:
+                        sorted_pts = sorted(pts, key=lambda p: p.Z)
+                        p1 = sorted_pts[0]
+                        # Find the next point at the same Z level (the base line)
+                        for c in sorted_pts[1:]:
+                            if abs(c.Z - p1.Z) < 0.1:
+                                p2 = c;
+                                break
+
+                    # Apply offset vector
+                    off_v = XYZ(offset_vec.X * offset_dist, offset_vec.Y * offset_dist, 0)
+                    p1_off = p1.Add(off_v)
+                    p2_off = p2.Add(off_v)
+
+                    line = Line.CreateBound(p1_off, p2_off)
+
+                    # Height
+                    height = max(zs) - min_z
+                    if height < 0.1: height = 10.0  # Fallback
 
                     Wall.Create(doc, line, t_id, level_id, height, 0.0, False, False)
                     log("Built Wall: " + e['name'])
 
-                # --- FLOORS (Horizontal/Slab) ---
-                elif e['tilt'] == 180 or e['tilt'] == 0:
+                # ===========================
+                # FLOORS
+                # ===========================
+                elif e['tilt'] > 170 or e['tilt'] < 10:
                     t_id = ensure_type(e['type_name'], e['layers'], 'Floor')
-                    # Project to flat loop at Min Z
+                    if not t_id: continue
+
                     loop_pts = [XYZ(p.X, p.Y, min_z) for p in pts]
                     if not loop_pts[0].IsAlmostEqualTo(loop_pts[-1]): loop_pts.append(loop_pts[0])
-
                     loop = CurveLoop()
                     for i in range(len(loop_pts) - 1):
                         loop.Append(Line.CreateBound(loop_pts[i], loop_pts[i + 1]))
@@ -251,62 +351,71 @@ def build_model(json_path, max_stage):
                     Floor.Create(doc, [loop], t_id, level_id)
                     log("Built Floor: " + e['name'])
 
-                # --- ROOFS (Pitched) ---
-                elif 0 < e['tilt'] < 90:
+                # ===========================
+                # ROOFS
+                # ===========================
+                elif 10 <= e['tilt'] <= 170:
                     t_id = ensure_type(e['type_name'], e['layers'], 'Roof')
+                    if not t_id: continue
 
-                    # 1. Create Footprint (Flat Loop)
-                    footprint = CurveLoop()
+                    # Flatten points to footprint
                     flat_pts = [XYZ(p.X, p.Y, min_z) for p in pts]
                     if not flat_pts[0].IsAlmostEqualTo(flat_pts[-1]): flat_pts.append(flat_pts[0])
 
+                    footprint = CurveLoop()
                     for i in range(len(flat_pts) - 1):
                         footprint.Append(Line.CreateBound(flat_pts[i], flat_pts[i + 1]))
 
-                    # 2. Create Roof
-                    # For 2025 we use FootPrintRoof.Create
-                    # We must manage ModelCurveArray for slopes (Old API) or set param after (New API)
-                    # NOTE: In Dynamo Python, FootPrintRoof.Create returns the element directly
+                    # Create Roof (Hybrid API)
+                    try:
+                        loops = SCG.List[CurveLoop]()
+                        loops.Add(footprint)
+                        model_curves = FootPrintRoof.Create(doc, loops, level_id, t_id)
+                    except AttributeError:
+                        c_array = CurveArray()
+                        for c in footprint: c_array.Append(c)
+                        model_curves = ModelCurveArray()
+                        doc.Create.NewFootPrintRoof(c_array, doc.GetElement(level_id), doc.GetElement(t_id),
+                                                    model_curves)
 
-                    r = FootPrintRoof.Create(doc, level_id, t_id, footprint)
+                    doc.Regenerate()
 
-                    # 3. Set Slope
-                    # Identify the Eave (Lowest Z edge of the actual 3D polygon)
-                    # We iterate the model curves generated by the roof
-                    model_curves = r.GetProfiles()  # Returns ModelCurveArray
+                    # FIND LOWEST EDGE
+                    min_curve_z = 99999
+                    lowest_curve = None
 
-                    # This part is tricky in API.
-                    # Simpler strategy: Set slope for ALL lines, then correct?
-                    # No, for a shed roof, only the lowest edge defines slope.
+                    # First pass: find absolute min Z of the geometry
+                    # (We already have min_z from points)
 
-                    # Let's try to set the Slope Param for the line that matches the lowest edge
-                    slope_ratio = math.tan(math.radians(e['tilt']))
+                    slope_rad = e['tilt'] * (math.pi / 180.0)
 
-                    for curve_loop in model_curves:
-                        for model_curve in curve_loop:
-                            # Check if this curve is "low" (Eave)
-                            # We compare its Z or location to our base_pts
-                            # Simplification: Just apply slope to the longest edge for now or all?
-                            # Applying to all creates a pyramid.
-                            # We apply to the edge that is strictly horizontal (Delta Z of actual 3D points is 0)
+                    for mc in model_curves:
+                        c = mc.GeometryCurve
+                        # Check mid point Z
+                        mid_z = (c.GetEndPoint(0).Z + c.GetEndPoint(1).Z) / 2.0
 
-                            # Let's just set it for the first curve for this sprint test
-                            r.DefinesSlope[model_curve] = True
-                            r.SlopeAngle[model_curve] = math.radians(e['tilt'])
-                            # Only set for one! Then break.
-                            # (Real logic requires matching 3D edge to 2D footprint edge)
-                            break
+                        # Only consider horizontal lines for slope!
+                        p0 = c.GetEndPoint(0)
+                        p1 = c.GetEndPoint(1)
+                        is_horizontal = abs(p0.Z - p1.Z) < 0.01
 
-                    log("Built Roof: " + e['name'])
+                        # We want the line that is at the BOTTOM (approx min_z) and HORIZONTAL
+                        if is_horizontal and abs(mid_z - min_z) < 0.2:
+                            mc.DefinesSlope = True
+                            try:
+                                mc.SlopeAngle = slope_rad
+                            except:
+                                pass
+
+                    log("Built Sloped Roof: " + e['name'])
 
             except Exception as ex:
-                log("FAIL {}: {}".format(e['name'], ex))
+                log_error("Element " + e.get('name', '?'), ex)
 
     TransactionManager.Instance.TransactionTaskDone()
     return "Done. Check Log: " + LOG_FILE
 
 
-# --- RUN ---
-# Hardcode path again here to be safe
-file_path = r"C:\Users\tglla\Documents\EnvolventeCTE--20251230.json"
+file_path = IN[0]
 OUT = build_model(file_path, TARGET_STAGE)
+print("Done")
